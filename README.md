@@ -4,7 +4,7 @@ Python scripts to automate aerodynamic analysis and concept design workflows usi
 
 ## Setup
 
-- Install [OpenVSP 3.47.0+](http://openvsp.org/)
+- Install [OpenVSP 3.57.1](http://openvsp.org/)
 - Create a venv and install the OpenVSP Python API into it
 - `pip install numpy scipy pandas matplotlib plotly neuralfoil aerosandbox dash dash-bootstrap-components opencv-python`
 
