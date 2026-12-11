@@ -21,8 +21,6 @@ RHO = 1.225
 MU = 1.81e-5
 A_SOUND = 343.0
 
-_KULFAN_CACHE = {}
-
 
 def cleanup(*patterns):
     for pat in patterns:
@@ -49,6 +47,17 @@ def make_pool(n_workers=None, initializer=None, initargs=()):
         )
     finally:
         os.environ.pop("VSP_POOL_TMP", None)
+
+
+def collect_pool(it, total, idle_timeout):
+    out = []
+    while len(out) < total:
+        try:
+            out.append(it.next(timeout=idle_timeout))
+        except multiprocessing.TimeoutError:
+            print(f"\n[warn] No worker completed in {idle_timeout}s ({len(out)}/{total} done); moving on.", flush=True)
+            return out, True
+    return out, False
 
 
 def planform(root_chord, taper, span):
@@ -99,26 +108,23 @@ def add_wing(
 ):
     wid = vsp.AddGeom("WING", "")
     vsp.SetGeomName(wid, name)
-    if sym is not None:
-        vsp.SetParmVal(wid, "Sym_Planar_Flag", "Sym", float(sym))
-    vsp.SetParmVal(wid, "TotalSpan", "WingGeom", float(span))
-    vsp.SetParmVal(wid, "Root_Chord", "XSec_1", float(root_chord))
-    vsp.SetParmVal(wid, "Tip_Chord", "XSec_1", float(tip_chord))
-    vsp.SetParmVal(wid, "Sweep", "XSec_1", float(sweep))
-    vsp.SetParmVal(wid, "Dihedral", "XSec_1", float(dihedral))
-    vsp.SetParmVal(wid, "Twist", "XSec_1", float(twist))
-    if twist_loc is not None:
-        vsp.SetParmVal(wid, "Twist_Location", "XSec_1", float(twist_loc))
-    if x_loc:
-        vsp.SetParmVal(wid, "X_Rel_Location", "XForm", float(x_loc))
-    if x_rot:
-        vsp.SetParmVal(wid, "X_Rel_Rotation", "XForm", float(x_rot))
-    if alpha:
-        vsp.SetParmVal(wid, "Y_Rel_Rotation", "XForm", float(alpha))
-    if span_res is not None:
-        vsp.SetParmVal(wid, "SectTess_U", "XSec_1", float(span_res))
-    if chord_res is not None:
-        vsp.SetParmVal(wid, "Tess_W", "Shape", float(chord_res))
+    for parm, grp, val in (
+        ("Sym_Planar_Flag", "Sym", sym),
+        ("TotalSpan", "WingGeom", span),
+        ("Root_Chord", "XSec_1", root_chord),
+        ("Tip_Chord", "XSec_1", tip_chord),
+        ("Sweep", "XSec_1", sweep),
+        ("Dihedral", "XSec_1", dihedral),
+        ("Twist", "XSec_1", twist),
+        ("Twist_Location", "XSec_1", twist_loc),
+        ("X_Rel_Location", "XForm", x_loc or None),
+        ("X_Rel_Rotation", "XForm", x_rot or None),
+        ("Y_Rel_Rotation", "XForm", alpha or None),
+        ("SectTess_U", "XSec_1", span_res),
+        ("Tess_W", "Shape", chord_res),
+    ):
+        if val is not None:
+            vsp.SetParmVal(wid, parm, grp, float(val))
 
     if airfoil_file is not None:
         surf = vsp.GetXSecSurf(wid, 0)
@@ -204,31 +210,23 @@ def run_vspaero(
 
     aero = "VSPAEROSweep"
     vsp.SetAnalysisInputDefaults(aero)
-    vsp.SetDoubleAnalysisInput(aero, "Sref", [float(s_ref)])
-    vsp.SetDoubleAnalysisInput(aero, "bref", [float(b_ref)])
-    vsp.SetDoubleAnalysisInput(aero, "cref", [float(c_ref)])
-    vsp.SetDoubleAnalysisInput(aero, "Xcg", [float(x_cg)])
-    vsp.SetDoubleAnalysisInput(aero, "AlphaStart", [float(alpha_start)])
-    vsp.SetDoubleAnalysisInput(aero, "AlphaEnd", [float(alpha_end)])
-    vsp.SetIntAnalysisInput(aero, "AlphaNpts", [int(alpha_npts)])
-    vsp.SetDoubleAnalysisInput(aero, "MachStart", [velocity / A_SOUND])
-    vsp.SetIntAnalysisInput(aero, "MachNpts", [1])
-    vsp.SetDoubleAnalysisInput(aero, "Vinf", [float(velocity)])
-    vsp.SetIntAnalysisInput(aero, "WakeNumIter", [int(wake_iter)])
     vsp.SetStringAnalysisInput(aero, "RedirectFile", [f"{vsp3_path}_log.txt"])
-
-    if set_re:
-        vsp.SetDoubleAnalysisInput(aero, "ReCref", [RHO * velocity * c_ref / MU])
-    if set_rho:
-        vsp.SetDoubleAnalysisInput(aero, "Rho", [RHO])
-    if symmetry is not None:
-        vsp.SetIntAnalysisInput(aero, "Symmetry", [int(symmetry)])
-    if unsteady_type is not None:
-        vsp.SetIntAnalysisInput(aero, "UnsteadyType", [int(unsteady_type)])
-    if fixed_wake is not None:
-        vsp.SetIntAnalysisInput(aero, "FixedWakeFlag", [int(fixed_wake)])
-    if ncpu is not None:
-        vsp.SetIntAnalysisInput(aero, "NCPU", [int(ncpu)])
+    for key, val in (
+        ("Sref", s_ref), ("bref", b_ref), ("cref", c_ref), ("Xcg", x_cg),
+        ("AlphaStart", alpha_start), ("AlphaEnd", alpha_end),
+        ("MachStart", velocity / A_SOUND), ("Vinf", velocity),
+        ("ReCref", RHO * velocity * c_ref / MU if set_re else None),
+        ("Rho", RHO if set_rho else None),
+    ):
+        if val is not None:
+            vsp.SetDoubleAnalysisInput(aero, key, [float(val)])
+    for key, val in (
+        ("AlphaNpts", alpha_npts), ("MachNpts", 1), ("WakeNumIter", wake_iter),
+        ("Symmetry", symmetry), ("UnsteadyType", unsteady_type),
+        ("FixedWakeFlag", fixed_wake), ("NCPU", ncpu),
+    ):
+        if val is not None:
+            vsp.SetIntAnalysisInput(aero, key, [int(val)])
 
     vsp.ExecAnalysis(aero)
     if unsteady_type is not None:
@@ -322,13 +320,10 @@ def _read_lod(lod_path):
     }
 
 
+@functools.lru_cache(maxsize=None)
 def _kulfan_params(airfoil_file):
-    if airfoil_file not in _KULFAN_CACHE:
-        import aerosandbox as asb
-        _KULFAN_CACHE[airfoil_file] = asb.Airfoil(
-            name="wing", coordinates=airfoil_file
-        ).to_kulfan_airfoil().kulfan_parameters
-    return _KULFAN_CACHE[airfoil_file]
+    import aerosandbox as asb
+    return asb.Airfoil(name="wing", coordinates=airfoil_file).to_kulfan_airfoil().kulfan_parameters
 
 
 def _pick_lod_block(blocks, alpha_target):
@@ -748,62 +743,44 @@ def plot_dashboard(sweep_csv, stab_csv, title, targets=None):
     return fig
 
 
-def _solve_pitch_trim_alpha(sweep_csv, velocity):
+def _sweep_curve_eval(sweep_csv, col, velocity):
     import pandas as pd
-    from scipy.interpolate import RegularGridInterpolator
+    from scipy.interpolate import RegularGridInterpolator, interp1d
 
-    df = pd.read_csv(sweep_csv)
-    piv = df.pivot(index="Velocity", columns="Alpha_deg", values="Cm").sort_index().sort_index(axis=1)
-    vel_grid = piv.index.to_numpy(dtype=float)
-    alpha_grid = piv.columns.to_numpy(dtype=float)
-    cm_vals = piv.to_numpy(dtype=float)
+    piv = pd.read_csv(sweep_csv).pivot(index="Velocity", columns="Alpha_deg", values=col).sort_index().sort_index(axis=1)
+    vel_grid, alpha_grid, vals = piv.index.to_numpy(dtype=float), piv.columns.to_numpy(dtype=float), piv.to_numpy(dtype=float)
+    if len(vel_grid) == 1:
+        fn = interp1d(alpha_grid, vals[0], kind="linear", fill_value="extrapolate")
+        return alpha_grid, lambda a: float(fn(a))
+    fn = RegularGridInterpolator((vel_grid, alpha_grid), vals, method="linear", bounds_error=False, fill_value=None)
+    return alpha_grid, lambda a: float(fn([[float(velocity), float(a)]])[0])
+
+
+def _solve_pitch_trim_alpha(sweep_csv, velocity):
+    alpha_grid, eval_cm = _sweep_curve_eval(sweep_csv, "Cm", velocity)
     if len(alpha_grid) < 2:
         return 0.0
-
-    if len(vel_grid) == 1:
-        cm_curve = cm_vals[0]
-    else:
-        f_cm = RegularGridInterpolator((vel_grid, alpha_grid), cm_vals, method="linear",
-                                       bounds_error=False, fill_value=None)
-        cm_curve = np.array([float(f_cm([[float(velocity), float(a)]])[0]) for a in alpha_grid])
-
+    cm_curve = np.array([eval_cm(float(a)) for a in alpha_grid])
     roots = []
     for i in range(len(alpha_grid) - 1):
         c0, c1 = cm_curve[i], cm_curve[i + 1]
         if c0 == 0.0:
             roots.append(float(alpha_grid[i]))
         elif c0 * c1 < 0.0:
-            a0, a1 = alpha_grid[i], alpha_grid[i + 1]
-            roots.append(float(a0 - c0 * (a1 - a0) / (c1 - c0)))
+            roots.append(float(alpha_grid[i] - c0 * (alpha_grid[i + 1] - alpha_grid[i]) / (c1 - c0)))
     if cm_curve[-1] == 0.0:
         roots.append(float(alpha_grid[-1]))
     return min(roots, key=abs) if roots else 0.0
 
 
 def _static_longitudinal_from_sweep(sweep_csv, velocity, alpha_deg, delta_deg=1.0):
-    import pandas as pd
-    from scipy.interpolate import RegularGridInterpolator, interp1d
-
-    df = pd.read_csv(sweep_csv)
-    piv_cl = df.pivot(index="Velocity", columns="Alpha_deg", values="CL").sort_index().sort_index(axis=1)
-    piv_cm = df.pivot(index="Velocity", columns="Alpha_deg", values="Cm").sort_index().sort_index(axis=1)
-    vel_grid = piv_cl.index.to_numpy(dtype=float)
-    alpha_grid = piv_cl.columns.to_numpy(dtype=float)
+    alpha_grid, eval_cl = _sweep_curve_eval(sweep_csv, "CL", velocity)
     if len(alpha_grid) < 2:
         return None
-
-    def eval_at(vals, a):
-        if len(vel_grid) == 1:
-            return float(interp1d(alpha_grid, vals[0], kind="linear", fill_value="extrapolate")(a))
-        f = RegularGridInterpolator((vel_grid, alpha_grid), vals, method="linear",
-                                    bounds_error=False, fill_value=None)
-        return float(f([[float(velocity), float(a)]])[0])
-
-    cl_vals = piv_cl.to_numpy(dtype=float)
-    cm_vals = piv_cm.to_numpy(dtype=float)
+    _, eval_cm = _sweep_curve_eval(sweep_csv, "Cm", velocity)
     d_alpha = np.deg2rad(2.0 * delta_deg)
-    cl_alpha = (eval_at(cl_vals, alpha_deg + delta_deg) - eval_at(cl_vals, alpha_deg - delta_deg)) / d_alpha
-    cm_alpha = (eval_at(cm_vals, alpha_deg + delta_deg) - eval_at(cm_vals, alpha_deg - delta_deg)) / d_alpha
+    cl_alpha = (eval_cl(alpha_deg + delta_deg) - eval_cl(alpha_deg - delta_deg)) / d_alpha
+    cm_alpha = (eval_cm(alpha_deg + delta_deg) - eval_cm(alpha_deg - delta_deg)) / d_alpha
     sm = -cm_alpha / cl_alpha if (np.isfinite(cl_alpha) and abs(cl_alpha) > 1e-9) else float("nan")
     return {"CL_alpha": float(cl_alpha), "Cm_alpha": float(cm_alpha), "Static_Margin": float(sm)}
 
@@ -878,22 +855,21 @@ def feasibility_score(objective, cons, *, feas_tol=1e-3, offset=100.0, l1=50.0, 
 
 
 def select_diverse_seeds(candidates, n_starts, min_dist):
-    chosen, chosen_ids, thresh = [], set(), float(min_dist)
+    chosen_idx, thresh = [], float(min_dist)
     target = min(n_starts, len(candidates))
-    while len(chosen) < target:
+    while len(chosen_idx) < target:
         picked = False
-        for c in candidates:
-            if id(c) in chosen_ids:
+        for i, c in enumerate(candidates):
+            if i in chosen_idx:
                 continue
-            if not chosen or min(float(np.linalg.norm(c["u"] - s["u"])) for s in chosen) >= thresh:
-                chosen.append(c)
-                chosen_ids.add(id(c))
+            if not chosen_idx or min(float(np.linalg.norm(c["u"] - candidates[j]["u"])) for j in chosen_idx) >= thresh:
+                chosen_idx.append(i)
                 picked = True
-                if len(chosen) >= target:
+                if len(chosen_idx) >= target:
                     break
         if not picked:
             thresh = 0.0 if thresh < 1e-4 else thresh * 0.5
-    return [c["u"] for c in chosen]
+    return [candidates[i]["u"] for i in chosen_idx]
 
 
 def plot_design_space(rows, var_names, lo, hi, cobyla_summaries, best_row, title, out_path="design_space.png"):
