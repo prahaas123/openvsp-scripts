@@ -427,10 +427,15 @@ def evaluate_wing_cruise(
     q_inf = 0.5 * rho * velocity ** 2
     alpha_lo, alpha_hi = float(alpha_sweep[0]), float(alpha_sweep[1])
 
+    airfoil_abs = os.path.abspath(airfoil_file)
+    orig_cwd = os.getcwd()
+    workdir = tempfile.mkdtemp(prefix=f"{run_id}_")
+
     try:
+        os.chdir(workdir)
         vsp3_path = generate_wing(
             run_id, span, root_chord, taper, sweep, dihedral, washout,
-            airfoil_file, span_res=span_res, chord_res=chord_res,
+            airfoil_abs, span_res=span_res, chord_res=chord_res,
         )
 
         r_lin = run_vspaero(
@@ -453,7 +458,7 @@ def evaluate_wing_cruise(
         x_cg = x_np - static_margin * mac
         stall = critical_section_stall(
             _read_lod(f"{run_id}.lod"), alpha_lo, alpha_hi, cl_lo, cl_hi,
-            weight, s_ref, span, v_stall_max, airfoil_file, rho=rho,
+            weight, s_ref, span, v_stall_max, airfoil_abs, rho=rho,
         )
 
         alpha_run = float(np.clip(alpha_lo + (weight / (q_inf * s_ref) - cl_lo) / cl_alpha_deg, *alpha_bounds))
@@ -467,9 +472,9 @@ def evaluate_wing_cruise(
         cl_0, cdi_0, cm_0 = (pick(r_cr[k], a_cr, alpha_run) for k in ("CL", "CDi", "CMy"))
 
         cd0_strip, max_strip_cl_frac = strip_cd0_and_margin(
-            f"{run_id}.lod", s_ref, velocity, airfoil_file, alpha_target=alpha_run, rho=rho
+            f"{run_id}.lod", s_ref, velocity, airfoil_abs, alpha_target=alpha_run, rho=rho
         )
-        cd0 = cd0_strip if profile_drag_model == "strip" else estimate_cd0(mac, s_ref, sweep, velocity, airfoil_file, rho=rho)
+        cd0 = cd0_strip if profile_drag_model == "strip" else estimate_cd0(mac, s_ref, sweep, velocity, airfoil_abs, rho=rho)
         cd_0 = cdi_0 + cd0
 
         return dict(
@@ -481,7 +486,8 @@ def evaluate_wing_cruise(
             x_np=x_np, x_cg=x_cg, x_np_est=wing_ac_x(root_chord, taper, span, sweep),
         )
     finally:
-        cleanup(f"{run_id}*")
+        os.chdir(orig_cwd)
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 def oswald_from_polar(CL, CDi, Sref, bref):

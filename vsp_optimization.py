@@ -55,7 +55,7 @@ TAIL_H_WEIGHT = 4.0         # [N/m^3]  penalizes S_ref * MAC
 TAIL_V_WEIGHT = 0.4         # [N/m^3]  penalizes S_ref * span
 
 # Optimizer Controls
-N_SOBOL_AERO = 64                       # buildable Sobol samples sent to VSPAERO
+N_SOBOL_AERO = 128                      # buildable Sobol samples sent to VSPAERO
 N_STARTS = min(os.cpu_count() or 1, 6)  # parallel multi-start COBYLA runs
 MIN_SEED_DIST = 0.20                    # min normalized [0, 1]^d spacing between seeds
 COBYLA_RHOBEG = 0.15                    # initial COBYLA trust-region radius in [0, 1]^d
@@ -351,13 +351,24 @@ def print_optimal_report(row):
         print(f"  {k:16s}: {gv:+.4f}  {tag}")
     print(f"\nAll evaluations logged to: {LOG_CSV}\n")
 
+def _collect_pool(it, total, idle_timeout):
+    out = []
+    while len(out) < total:
+        try:
+            out.append(it.next(timeout=idle_timeout))
+        except multiprocessing.TimeoutError:
+            print(f"\n[warn] No worker completed in {idle_timeout}s ({len(out)}/{total} done); moving on.", flush=True)
+            return out, True
+    return out, False
+
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
     if not VAR_NAMES:
         raise ValueError("every parameter in PARAMS is fixed; give at least one a (lo, hi) range")
 
-    with open(LOG_CSV, "w", newline="") as f:
+    log_csv = os.path.abspath(LOG_CSV)
+    with open(log_csv, "w", newline="") as f:
         csv.DictWriter(f, fieldnames=LOG_FIELDS).writeheader()
 
     tc_max, x_tc_max = vu.airfoil_thickness(AIRFOIL_FILE)
@@ -375,20 +386,31 @@ def main():
 
     sobol_results, cobyla_summaries = [], []
     manager = multiprocessing.Manager()
-    pool = vu.make_pool(N_WORKERS, initializer=_init_worker, initargs=(manager.Lock(), LOG_CSV, tc_max))
+    lock = manager.Lock()
+    pool = vu.make_pool(N_WORKERS, initializer=_init_worker, initargs=(lock, log_csv, tc_max))
 
     try:
-        sobol_results = list(pool.imap_unordered(_eval_sobol_worker, buildable_u))
+        sobol_results, timed_out = _collect_pool(
+            pool.imap_unordered(_eval_sobol_worker, buildable_u), len(buildable_u), idle_timeout=120
+        )
         print_sobol_summary(total_checked, n_pre_reject, reject_counts, sobol_results)
 
         if not EXPLORE_ONLY:
+            if timed_out:
+                pool.terminate()
+                pool.join()
+                pool = vu.make_pool(N_WORKERS, initializer=_init_worker, initargs=(lock, log_csv, tc_max))
             ranked = sorted((r for r in sobol_results if r["res"] is not None), key=lambda r: r["score"])
             seeds = vu.select_diverse_seeds(ranked, N_STARTS, MIN_SEED_DIST)
             if seeds:
                 print(f"\nStage 2: Launching {len(seeds)} parallel COBYLA starts "
                       f"(rhobeg={COBYLA_RHOBEG}, tol={COBYLA_TOL}, maxiter={COBYLA_MAXITER})...\n")
                 tasks = [(i + 1, u0, COBYLA_RHOBEG, COBYLA_TOL, COBYLA_MAXITER) for i, u0 in enumerate(seeds)]
-                cobyla_summaries = list(pool.imap_unordered(_run_cobyla_worker, tasks))
+                cobyla_summaries, _ = _collect_pool(
+                    pool.imap_unordered(_run_cobyla_worker, tasks),
+                    len(tasks),
+                    idle_timeout=max(300, COBYLA_MAXITER * 20),
+                )
                 print_convergence_table(cobyla_summaries)
     except KeyboardInterrupt:
         print("\n\nInterrupted. Reporting the best feasible design logged so far.")
@@ -397,7 +419,7 @@ def main():
         pool.join()
         manager.shutdown()
 
-    with open(LOG_CSV, newline="") as f:
+    with open(log_csv, newline="") as f:
         rows = list(csv.DictReader(f))
     best_feas, best_any = lookup_best(rows)
     best_row = best_feas or best_any
