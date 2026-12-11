@@ -60,6 +60,14 @@ def planform(root_chord, taper, span):
     return dict(tip_chord=tip_chord, s_ref=s_ref, ar=ar, mac=mac, y_mac=y_mac)
 
 
+def planform_from_s_ar(s_ref, ar, taper):
+    span = math.sqrt(max(ar * s_ref, 1e-12))
+    c_avg = s_ref / max(span, 1e-12)
+    root_chord = 2.0 * c_avg / (1.0 + taper)
+    g = planform(root_chord, taper, span)
+    return dict(span=span, root_chord=root_chord, **g)
+
+
 def wing_ac_x(root_chord, taper, span, sweep_deg):
     g = planform(root_chord, taper, span)
     return g["y_mac"] * math.tan(math.radians(sweep_deg)) + 0.25 * g["mac"]
@@ -314,31 +322,89 @@ def _read_lod(lod_path):
     }
 
 
-def strip_cd0(lod_path, s_ref, velocity, airfoil_file, *, rho=RHO, n_crit=9.0, model_size="large"):
-    import neuralfoil as nf
+def _kulfan_params(airfoil_file):
     if airfoil_file not in _KULFAN_CACHE:
         import aerosandbox as asb
         _KULFAN_CACHE[airfoil_file] = asb.Airfoil(
             name="wing", coordinates=airfoil_file
         ).to_kulfan_airfoil().kulfan_parameters
-    kulfan = _KULFAN_CACHE[airfoil_file]
+    return _KULFAN_CACHE[airfoil_file]
 
-    out = {}
-    a_grid = np.linspace(-8.0, 18.0, 53)
-    for alpha, s in _read_lod(lod_path).items():
-        re = rho * velocity * s["V/Vref"] * s["Chord"] / MU
-        aa, rr = np.meshgrid(a_grid, re)
-        r = nf.get_aero_from_kulfan_parameters(
-            kulfan, alpha=aa.ravel(), Re=rr.ravel(), n_crit=n_crit, model_size=model_size
-        )
-        cl_grid, cd_grid = r["CL"].reshape(aa.shape), r["CD"].reshape(aa.shape)
-        cd = np.array([
-            np.interp(s["Cl"][i], cl_grid[i, : int(np.argmax(cl_grid[i])) + 1],
-                      cd_grid[i, : int(np.argmax(cl_grid[i])) + 1])
-            for i in range(len(re))
-        ])
-        out[alpha] = float(np.sum(cd * s["dArea"]) / s_ref)
-    return out
+
+def _pick_lod_block(blocks, alpha_target):
+    if not blocks:
+        raise RuntimeError("empty .lod file")
+    if alpha_target is None:
+        return next(iter(blocks.values()))
+    key = min(blocks, key=lambda a: abs(a - alpha_target))
+    return blocks[key]
+
+
+def _nf_polar_grid(airfoil_file, a_grid, re, *, n_crit=9.0, model_size="large"):
+    import neuralfoil as nf
+    aa, rr = np.meshgrid(a_grid, re)
+    r = nf.get_aero_from_kulfan_parameters(
+        _kulfan_params(airfoil_file), alpha=aa.ravel(), Re=rr.ravel(),
+        n_crit=n_crit, model_size=model_size,
+    )
+    return r["CL"].reshape(aa.shape), r["CD"].reshape(aa.shape)
+
+
+def strip_cd0_and_margin(
+    lod_path, s_ref, velocity, airfoil_file, *, alpha_target=None, rho=RHO, n_crit=9.0, model_size="large"
+):
+    s = _pick_lod_block(_read_lod(lod_path), alpha_target)
+    re = np.maximum(rho * velocity * s["V/Vref"] * s["Chord"] / MU, 1.0e4)
+    cl_grid, cd_grid = _nf_polar_grid(airfoil_file, np.linspace(-8.0, 20.0, 57), re, n_crit=n_crit, model_size=model_size)
+
+    cd = np.empty(len(re), dtype=float)
+    stall_frac = np.empty(len(re), dtype=float)
+    for i, (cl_row, cd_row) in enumerate(zip(cl_grid, cd_grid)):
+        i_max = int(np.argmax(cl_row))
+        i_min = int(np.argmin(cl_row[: i_max + 1]))
+        cl_max_i, cl_min_i, cl_i = float(cl_row[i_max]), float(cl_row[i_min]), float(s["Cl"][i])
+
+        frac_neg = (cl_i / cl_min_i) if (cl_i < 0.0 and cl_min_i < -1e-6) else 0.0
+        stall_frac[i] = max(cl_i / max(cl_max_i, 1e-6), frac_neg)
+
+        if cl_i > cl_max_i:
+            cd[i] = float(cd_row[i_max]) + 0.5 * (cl_i - cl_max_i) ** 2
+        elif cl_i < cl_min_i:
+            cd[i] = float(cd_row[i_min]) + 0.5 * (cl_min_i - cl_i) ** 2
+        else:
+            branch_cl, branch_cd = cl_row[i_min : i_max + 1], cd_row[i_min : i_max + 1]
+            order = np.argsort(branch_cl)
+            cd[i] = float(np.interp(cl_i, branch_cl[order], branch_cd[order]))
+
+    return float(np.sum(cd * s["dArea"]) / max(s_ref, 1e-12)), float(np.max(stall_frac))
+
+
+def critical_section_stall(
+    lod_blocks, alpha_lo, alpha_hi, cl_lo, cl_hi, weight, s_ref, span,
+    v_stall_max, airfoil_file, *, rho=RHO, n_crit=9.0, model_size="large",
+):
+    s_lo = _pick_lod_block(lod_blocks, alpha_lo)
+    s_hi = _pick_lod_block(lod_blocks, alpha_hi)
+    if len(s_lo["Cl"]) != len(s_hi["Cl"]) or len(s_lo["Cl"]) == 0:
+        raise RuntimeError("inconsistent .lod strip count for stall check")
+
+    d_alpha = alpha_hi - alpha_lo
+    cl_alpha_strip = (s_hi["Cl"] - s_lo["Cl"]) / d_alpha
+    re_stall = np.maximum(rho * v_stall_max * s_lo["Chord"] / MU, 1.0e4)
+    cl_grid, _ = _nf_polar_grid(airfoil_file, np.linspace(0.0, 22.0, 45), re_stall, n_crit=n_crit, model_size=model_size)
+    cl_max_strip = np.max(cl_grid, axis=1)
+
+    valid = cl_alpha_strip > 1e-4
+    if not np.any(valid):
+        raise RuntimeError("degenerate strip CL_alpha in stall check")
+
+    alpha_stall_strip = np.where(valid, alpha_lo + (cl_max_strip - s_lo["Cl"]) / np.where(valid, cl_alpha_strip, 1.0), np.inf)
+    i_crit = int(np.argmin(alpha_stall_strip))
+    alpha_stall = float(alpha_stall_strip[i_crit])
+    cl_max_wing = float(cl_lo + ((cl_hi - cl_lo) / d_alpha) * (alpha_stall - alpha_lo))
+    v_stall = math.sqrt(2.0 * weight / (rho * max(s_ref, 1e-12) * max(cl_max_wing, 0.05)))
+    y_stall_frac = float(abs(s_lo["Yavg"][i_crit]) / (0.5 * span)) if ("Yavg" in s_lo and span > 1e-9) else float("nan")
+    return dict(alpha_stall=alpha_stall, CL_max=cl_max_wing, V_stall=v_stall, y_stall_frac=y_stall_frac)
 
 
 def pick(values, coord, target):
@@ -349,65 +415,70 @@ def pick(values, coord, target):
     return float(np.asarray(values, dtype=float)[:n][int(np.argmin(np.abs(coord[:n] - target)))])
 
 
-def evaluate_wing(
-    p, run_id, velocity, airfoil_file, static_margin,
-    *, alpha_step=1.0, rho=RHO, profile_drag_model="strip",
-    span_res=10, chord_res=25, wake_iter=5, ncpu=1, warn_np=False,
+def evaluate_wing_cruise(
+    p, weight, run_id, velocity, v_stall_max, airfoil_file, static_margin,
+    *, alpha_sweep=(0.0, 5.0), rho=RHO, profile_drag_model="strip",
+    span_res=10, chord_res=25, wake_iter=5, ncpu=1, alpha_bounds=(-15.0, 25.0),
 ):
-    root_chord, taper, sweep, washout, span, alpha, dihedral = (
-        p["root_chord"], p["taper"], p["sweep"], p["washout"],
-        p["span"], p["alpha"], p["dihedral"],
-    )
-    g = planform(root_chord, taper, span)
-    s_ref, ar, mac = g["s_ref"], g["ar"], g["mac"]
+    s_ref, ar, taper = p["S_ref"], p["AR"], p["taper"]
+    sweep, washout, dihedral = p["sweep"], p["washout"], p["dihedral"]
+    g = planform_from_s_ar(s_ref, ar, taper)
+    span, root_chord, mac = g["span"], g["root_chord"], g["mac"]
     q_inf = 0.5 * rho * velocity ** 2
+    alpha_lo, alpha_hi = float(alpha_sweep[0]), float(alpha_sweep[1])
 
     try:
         vsp3_path = generate_wing(
             run_id, span, root_chord, taper, sweep, dihedral, washout,
             airfoil_file, span_res=span_res, chord_res=chord_res,
         )
-        r = run_vspaero(
+
+        r_lin = run_vspaero(
             vsp3_path, s_ref, span, mac, x_cg=0.0, velocity=velocity,
-            alpha_start=alpha - alpha_step, alpha_end=alpha + alpha_step, alpha_npts=3,
+            alpha_start=alpha_lo, alpha_end=alpha_hi, alpha_npts=2,
             wake_iter=wake_iter, ncpu=ncpu, set_rho=True, symmetry=0,
         )
-        if profile_drag_model == "strip":
-            by_alpha = strip_cd0(f"{run_id}.lod", s_ref, velocity, airfoil_file, rho=rho)
-            cd0 = np.array([pick(list(by_alpha.values()), list(by_alpha.keys()), a) for a in r["Alpha"]])
-        else:
-            cd0 = estimate_cd0(mac, s_ref, sweep, velocity, airfoil_file, rho=rho)
-        r["CD"] = r["CDi"] + cd0
+        a_lin = r_lin["Alpha"]
+        cl_lo, cl_hi = pick(r_lin["CL"], a_lin, alpha_lo), pick(r_lin["CL"], a_lin, alpha_hi)
+        cm_lo, cm_hi = pick(r_lin["CMy"], a_lin, alpha_lo), pick(r_lin["CMy"], a_lin, alpha_hi)
 
-        a = r["Alpha"]
-        cl_m, cl_0, cl_p = (pick(r["CL"], a, alpha + d * alpha_step) for d in (-1, 0, 1))
-        cm_m, cm_0, cm_p = (pick(r["CMy"], a, alpha + d * alpha_step) for d in (-1, 0, 1))
-        cd_0 = pick(r["CD"], a, alpha)
-
-        d_alpha = 2.0 * math.radians(alpha_step)
-        cl_alpha = (cl_p - cl_m) / d_alpha
-        cm_alpha = (cm_p - cm_m) / d_alpha
-        if not np.isfinite(cl_alpha) or abs(cl_alpha) < 1e-6:
+        d_alpha_deg = alpha_hi - alpha_lo
+        cl_alpha_deg = (cl_hi - cl_lo) / d_alpha_deg
+        cl_alpha_rad = cl_alpha_deg * (180.0 / math.pi)
+        cm_alpha_rad = (cm_hi - cm_lo) / math.radians(d_alpha_deg)
+        if not np.isfinite(cl_alpha_rad) or cl_alpha_rad < 1e-4:
             raise RuntimeError("degenerate CL_alpha")
 
-        x_np = -mac * (cm_alpha / cl_alpha)
+        x_np = -mac * (cm_alpha_rad / cl_alpha_rad)
         x_cg = x_np - static_margin * mac
-        x_np_est = wing_ac_x(root_chord, taper, span, sweep)
-        if warn_np and (not np.isfinite(x_np) or abs(x_np - x_np_est) > 0.5 * mac):
-            print(f"  [{run_id}] [warn] NP {x_np:.4f} m vs quarter-MAC estimate "
-                  f"{x_np_est:.4f} m -- check CMy sign convention / cref")
+        stall = critical_section_stall(
+            _read_lod(f"{run_id}.lod"), alpha_lo, alpha_hi, cl_lo, cl_hi,
+            weight, s_ref, span, v_stall_max, airfoil_file, rho=rho,
+        )
 
-        cm_cg = cm_0 + cl_0 * x_cg / mac
-        cm_alpha_cg = cm_alpha + cl_alpha * x_cg / mac
-        lift = q_inf * s_ref * cl_0
-        drag = q_inf * s_ref * cd_0
-        ld = cl_0 / cd_0 if cd_0 > 1e-9 else float("nan")
+        alpha_run = float(np.clip(alpha_lo + (weight / (q_inf * s_ref) - cl_lo) / cl_alpha_deg, *alpha_bounds))
+        cleanup(f"{run_id}.lod", f"{run_id}.polar")
+        r_cr = run_vspaero(
+            vsp3_path, s_ref, span, mac, x_cg=0.0, velocity=velocity,
+            alpha_start=alpha_run, alpha_end=alpha_run, alpha_npts=1,
+            wake_iter=wake_iter, ncpu=ncpu, set_rho=True, symmetry=0,
+        )
+        a_cr = r_cr["Alpha"]
+        cl_0, cdi_0, cm_0 = (pick(r_cr[k], a_cr, alpha_run) for k in ("CL", "CDi", "CMy"))
+
+        cd0_strip, max_strip_cl_frac = strip_cd0_and_margin(
+            f"{run_id}.lod", s_ref, velocity, airfoil_file, alpha_target=alpha_run, rho=rho
+        )
+        cd0 = cd0_strip if profile_drag_model == "strip" else estimate_cd0(mac, s_ref, sweep, velocity, airfoil_file, rho=rho)
+        cd_0 = cdi_0 + cd0
 
         return dict(
-            AR=ar, S_ref=s_ref, MAC=mac, tip_chord=g["tip_chord"],
-            CL=cl_0, CD=cd_0, LD=ld, drag=drag, lift=lift,
-            CM_cg=cm_cg, CM_alpha_cg=cm_alpha_cg,
-            x_np=x_np, x_cg=x_cg, x_np_est=x_np_est,
+            span=span, root_chord=root_chord, tip_chord=g["tip_chord"], AR=ar, S_ref=s_ref, MAC=mac,
+            alpha_cruise=alpha_run, max_strip_cl_frac=max_strip_cl_frac, **stall,
+            CL=cl_0, CD=cd_0, CDi=cdi_0, CD0=cd0, LD=(cl_0 / cd_0 if cd_0 > 1e-9 else float("nan")),
+            drag=q_inf * s_ref * cd_0, lift=q_inf * s_ref * cl_0,
+            CM_cg=cm_0 + cl_0 * x_cg / mac, CM_alpha_cg=cm_alpha_rad + cl_alpha_rad * x_cg / mac,
+            x_np=x_np, x_cg=x_cg, x_np_est=wing_ac_x(root_chord, taper, span, sweep),
         )
     finally:
         cleanup(f"{run_id}*")
@@ -790,3 +861,89 @@ def run_single_design(
         plot_dashboard("aero_full.csv", "stability.csv", title, targets=stability_targets)
     except Exception as exc:
         print(f"[dashboard] skipped: {exc}")
+
+
+def feasibility_score(objective, cons, *, feas_tol=1e-3, offset=100.0, l1=50.0, l2=200.0):
+    viols = [max(0.0, -float(v)) for v in cons.values()]
+    max_viol = max(viols, default=0.0)
+    if max_viol <= feas_tol:
+        return True, float(objective), max_viol
+    return False, float(offset + l1 * sum(viols) + l2 * sum(v * v for v in viols)), max_viol
+
+
+def select_diverse_seeds(candidates, n_starts, min_dist):
+    chosen, chosen_ids, thresh = [], set(), float(min_dist)
+    target = min(n_starts, len(candidates))
+    while len(chosen) < target:
+        picked = False
+        for c in candidates:
+            if id(c) in chosen_ids:
+                continue
+            if not chosen or min(float(np.linalg.norm(c["u"] - s["u"])) for s in chosen) >= thresh:
+                chosen.append(c)
+                chosen_ids.add(id(c))
+                picked = True
+                if len(chosen) >= target:
+                    break
+        if not picked:
+            thresh = 0.0 if thresh < 1e-4 else thresh * 0.5
+    return [c["u"] for c in chosen]
+
+
+def plot_design_space(rows, var_names, lo, hi, cobyla_summaries, best_row, title, out_path="design_space.png"):
+    nd = len(var_names)
+    if nd < 2 or not rows:
+        return
+    import matplotlib.pyplot as plt
+
+    vals = {n: np.array([float(r[n]) for r in rows]) for n in var_names}
+    feas = np.array([int(float(r["feasible"])) == 1 for r in rows])
+    objs = np.array([float(r["objective"]) if r.get("objective", "") != "" else np.nan for r in rows])
+    valid_feas = feas & np.isfinite(objs)
+
+    size = max(2.6 * (nd - 1), 5.0)
+    fig, ax = plt.subplots(nd - 1, nd - 1, figsize=(size, size), squeeze=False)
+    norm = plt.Normalize(*np.percentile(objs[valid_feas], [2, 95])) if valid_feas.sum() >= 2 else None
+    sc = None
+    for r_i in range(1, nd):
+        for c_i in range(nd - 1):
+            a = ax[r_i - 1, c_i]
+            if c_i >= r_i:
+                a.axis("off")
+                continue
+            xn, yn = var_names[c_i], var_names[r_i]
+            a.scatter(vals[xn][~feas], vals[yn][~feas], s=8, c="0.82", lw=0)
+            if valid_feas.any():
+                sc = a.scatter(vals[xn][valid_feas], vals[yn][valid_feas], s=16, c=objs[valid_feas], cmap="viridis", norm=norm, lw=0)
+            for s in cobyla_summaries:
+                a.scatter(s["best"]["p"][xn], s["best"]["p"][yn], marker="*", s=90, c="orange", edgecolors="black", linewidths=0.6, zorder=5)
+            if best_row is not None:
+                a.scatter(float(best_row[xn]), float(best_row[yn]), marker="*", s=160, c="crimson", edgecolors="black", linewidths=0.8, zorder=6)
+            a.set(xlim=(lo[c_i], hi[c_i]), ylim=(lo[r_i], hi[r_i]))
+            a.tick_params(labelsize=7)
+            a.set_xlabel(xn, fontsize=9) if r_i == nd - 1 else a.set_xticklabels([])
+            a.set_ylabel(yn, fontsize=9) if c_i == 0 else a.set_yticklabels([])
+
+    if sc is not None:
+        fig.colorbar(sc, ax=ax, shrink=0.55, label="Objective J [N]")
+    fig.suptitle(title, fontsize=11)
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    print(f"[plot] Saved {out_path}")
+    plt.show()
+
+
+def visualize_stl(stl_path, title="Optimized Wing"):
+    try:
+        import pyvista as pv  # type: ignore
+    except ImportError:
+        print("[info] pyvista not available; skipping visualization.")
+        return
+    if not os.path.exists(stl_path):
+        print("Error: STL not found.")
+        return
+    plotter = pv.Plotter(title=title)
+    plotter.add_mesh(pv.read(stl_path), color="lightblue", show_edges=True, smooth_shading=True)
+    plotter.add_axes()
+    plotter.add_floor(face="-z", i_resolution=10, j_resolution=10, color="gray", opacity=0.2)
+    print("Opening PyVista window...")
+    plotter.show()
