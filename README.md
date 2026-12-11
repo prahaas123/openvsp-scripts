@@ -105,5 +105,5 @@ Simulates the lateral-directional response to a at `V_trim`. It interpolates the
 
 Finds the trim condition, then builds the linearized longitudinal and lateral state-space matrices and computes their eigenvalues. It plots them alongside the classic approximations: short period, phugoid, Dutch roll, roll and spiral.
 
-- **Edit:** `mass`, `Ix`, `Iy`, `Iz`, `Ixz`, and the assumed `CLq`, `CDq`.
+- **Edit:** `mass`, `Ix`, `Iy`, `Iz`, `Ixz`, and the assumed `CLq`.
 - **Output:** trim state and eigenvalues printed to the terminal and a root-locus style plot. Left half-plane means stable.
