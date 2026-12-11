@@ -151,7 +151,7 @@ def generate_wing(
 
 def generate_conventional(
     name, wing, htail, vtail, airfoil_file,
-    *, span_res=10, chord_res=25, twist_loc=None,
+    *, span_res=10, chord_res=25, tail_span_res=10, tail_chord_res=25, twist_loc=None,
 ):
     vsp.VSPCheckSetup()
     vsp.ClearVSPModel()
@@ -164,11 +164,13 @@ def generate_conventional(
     x_le = htail.get("x_le", htail.get("l_H", 0.0))
     add_wing(
         "HorizontalTail", htail["span"], htail["chord"], htail["chord"],
-        x_loc=x_le, alpha=htail["alpha"], naca=htail["airfoil"],
+        x_loc=x_le, alpha=htail["alpha"],
+        span_res=tail_span_res, chord_res=tail_chord_res, naca=htail["airfoil"],
     )
     add_wing(
         "VerticalTail", vtail["span"], vtail["chord"], vtail["chord"] * vtail.get("taper", 1.0),
-        sweep=vtail.get("sweep", 0.0), x_loc=x_le, x_rot=90.0, sym=0.0, naca=vtail["airfoil"],
+        sweep=vtail.get("sweep", 0.0), x_loc=x_le, x_rot=90.0, sym=0.0,
+        span_res=tail_span_res, chord_res=tail_chord_res, naca=vtail["airfoil"],
     )
     vsp.Update()
     vsp3_path = f"{name}.vsp3"
@@ -553,9 +555,10 @@ def plot_dashboard(sweep_csv, stab_csv, title, targets=None):
         ("Alpha_deg", "Lift", 2, 2, "Lift vs \u03b1 (N)",       "\u03b1 (deg)", "Lift (N)"),
         ("Alpha_deg", "Drag", 2, 3, "Drag vs \u03b1 (N)",       "\u03b1 (deg)", "Drag (N)"),
     ]
+    alpha_stab = float(stab.get("Alpha_deg", 0.0))
     titles = [p[4] for p in aero_plots] + [
         "Oswald e vs velocity",
-        "Cruise stability check (\u03b1 = 0\u00b0)",
+        f"Cruise stability check (\u03b1 = {alpha_stab:.2f}\u00b0)",
         "Stability derivatives",
     ]
     fig = make_subplots(
@@ -659,7 +662,7 @@ def plot_dashboard(sweep_csv, stab_csv, title, targets=None):
     v_cruise = stab.get("Velocity", "?")
     fig.update_layout(
         template="plotly_dark",
-        title=dict(text=f"{title} (stability @ {v_cruise} m/s, \u03b1 = 0\u00b0)", x=0.5, font=dict(size=22)),
+        title=dict(text=f"{title} (stability @ {v_cruise} m/s, \u03b1 = {alpha_stab:.2f}\u00b0)", x=0.5, font=dict(size=22)),
         height=1900, width=1500, paper_bgcolor="#111", plot_bgcolor="#1b1b1b",
         legend=dict(title="Velocity", orientation="v", x=1.01, y=1.0),
         margin=dict(l=60, r=60, t=90, b=40),
@@ -668,9 +671,69 @@ def plot_dashboard(sweep_csv, stab_csv, title, targets=None):
     return fig
 
 
+def _solve_pitch_trim_alpha(sweep_csv, velocity):
+    import pandas as pd
+    from scipy.interpolate import RegularGridInterpolator
+
+    df = pd.read_csv(sweep_csv)
+    piv = df.pivot(index="Velocity", columns="Alpha_deg", values="Cm").sort_index().sort_index(axis=1)
+    vel_grid = piv.index.to_numpy(dtype=float)
+    alpha_grid = piv.columns.to_numpy(dtype=float)
+    cm_vals = piv.to_numpy(dtype=float)
+    if len(alpha_grid) < 2:
+        return 0.0
+
+    if len(vel_grid) == 1:
+        cm_curve = cm_vals[0]
+    else:
+        f_cm = RegularGridInterpolator((vel_grid, alpha_grid), cm_vals, method="linear",
+                                       bounds_error=False, fill_value=None)
+        cm_curve = np.array([float(f_cm([[float(velocity), float(a)]])[0]) for a in alpha_grid])
+
+    roots = []
+    for i in range(len(alpha_grid) - 1):
+        c0, c1 = cm_curve[i], cm_curve[i + 1]
+        if c0 == 0.0:
+            roots.append(float(alpha_grid[i]))
+        elif c0 * c1 < 0.0:
+            a0, a1 = alpha_grid[i], alpha_grid[i + 1]
+            roots.append(float(a0 - c0 * (a1 - a0) / (c1 - c0)))
+    if cm_curve[-1] == 0.0:
+        roots.append(float(alpha_grid[-1]))
+    return min(roots, key=abs) if roots else 0.0
+
+
+def _static_longitudinal_from_sweep(sweep_csv, velocity, alpha_deg, delta_deg=1.0):
+    import pandas as pd
+    from scipy.interpolate import RegularGridInterpolator, interp1d
+
+    df = pd.read_csv(sweep_csv)
+    piv_cl = df.pivot(index="Velocity", columns="Alpha_deg", values="CL").sort_index().sort_index(axis=1)
+    piv_cm = df.pivot(index="Velocity", columns="Alpha_deg", values="Cm").sort_index().sort_index(axis=1)
+    vel_grid = piv_cl.index.to_numpy(dtype=float)
+    alpha_grid = piv_cl.columns.to_numpy(dtype=float)
+    if len(alpha_grid) < 2:
+        return None
+
+    def eval_at(vals, a):
+        if len(vel_grid) == 1:
+            return float(interp1d(alpha_grid, vals[0], kind="linear", fill_value="extrapolate")(a))
+        f = RegularGridInterpolator((vel_grid, alpha_grid), vals, method="linear",
+                                    bounds_error=False, fill_value=None)
+        return float(f([[float(velocity), float(a)]])[0])
+
+    cl_vals = piv_cl.to_numpy(dtype=float)
+    cm_vals = piv_cm.to_numpy(dtype=float)
+    d_alpha = np.deg2rad(2.0 * delta_deg)
+    cl_alpha = (eval_at(cl_vals, alpha_deg + delta_deg) - eval_at(cl_vals, alpha_deg - delta_deg)) / d_alpha
+    cm_alpha = (eval_at(cm_vals, alpha_deg + delta_deg) - eval_at(cm_vals, alpha_deg - delta_deg)) / d_alpha
+    sm = -cm_alpha / cl_alpha if (np.isfinite(cl_alpha) and abs(cl_alpha) > 1e-9) else float("nan")
+    return {"CL_alpha": float(cl_alpha), "Cm_alpha": float(cm_alpha), "Static_Margin": float(sm)}
+
+
 def run_single_design(
     prefix, build_fn, wing_params, velocities, alphas,
-    stability_velocity, x_cg, title, stability_targets=None,
+    stability_velocity, x_cg, title, stability_targets=None, stability_alpha=None,
 ):
     g = planform(wing_params["root_chord"], wing_params["taper"], wing_params["span"])
     s_ref, b_ref, c_ref = g["s_ref"], wing_params["span"], g["mac"]
@@ -704,18 +767,22 @@ def run_single_design(
                 cleanup(f"{case}*")
 
         v = stability_velocity
-        print(f"\n=== Running VSP Stability at {v} m/s (cruise) ===")
+        alpha_stab = float(_solve_pitch_trim_alpha("aero_full.csv", v)) if stability_alpha is None else float(stability_alpha)
+        print(f"\n=== Running VSP Stability at {v} m/s, alpha = {alpha_stab:.2f} deg ===")
         vsp3_path = shutil.copy(plane_vsp3, f"{case}.vsp3")
         run_vspaero(
             vsp3_path, s_ref, b_ref, c_ref, x_cg, v,
-            0.0, 0.0, 1, ncpu=8, thin_set=vsp.SET_SHOWN, set_re=True, set_rho=True,
+            alpha_stab, alpha_stab, 1, ncpu=8, thin_set=vsp.SET_SHOWN, set_re=True, set_rho=True,
             unsteady_type=1, fixed_wake=1,
         )
         stab_dict = read_stability(f"{case}.stab")
+        sweep_static = _static_longitudinal_from_sweep("aero_full.csv", v, alpha_stab)
+        if sweep_static is not None:
+            stab_dict.update(sweep_static)
         with open("stability.csv", "w", newline="") as f:
             writer = csv.writer(f)
-            writer.writerow(["Velocity", "Sref", "cref", "bref"] + list(stab_dict.keys()))
-            writer.writerow([v, s_ref, c_ref, b_ref] + list(stab_dict.values()))
+            writer.writerow(["Velocity", "Alpha_deg", "Sref", "cref", "bref"] + list(stab_dict.keys()))
+            writer.writerow([v, alpha_stab, s_ref, c_ref, b_ref] + list(stab_dict.values()))
     finally:
         cleanup(f"{run_id}*")
 

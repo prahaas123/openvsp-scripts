@@ -30,6 +30,7 @@ def main():
         ),
         wing_params, velocities, alphas, stability_velocity, x_cg,
         "Delta Flying-Wing UAV \u2014 Aero Sweep & Cruise Stability",
+        stability_alpha=None,
     )
 
 if __name__ == "__main__":

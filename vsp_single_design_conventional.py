@@ -58,7 +58,7 @@ def main():
         ),
         wing_params, velocities, alphas, stability_velocity, x_cg,
         "Conventional UAV \u2014 Aero Sweep & Cruise Stability",
-        stability_targets=stability_targets,
+        stability_targets=stability_targets, stability_alpha=None,
     )
 
 if __name__ == "__main__":
