@@ -181,6 +181,7 @@ def run_vspaero(
     alpha_start, alpha_end, alpha_npts,
     *, wake_iter=6, ncpu=None, thin_set=None,
     set_re=False, set_rho=False, symmetry=None, unsteady_type=None,
+    fixed_wake=None,
 ):
     vsp.ClearVSPModel()
     vsp.ReadVSPFile(vsp3_path)
@@ -214,6 +215,8 @@ def run_vspaero(
         vsp.SetIntAnalysisInput(aero, "Symmetry", [int(symmetry)])
     if unsteady_type is not None:
         vsp.SetIntAnalysisInput(aero, "UnsteadyType", [int(unsteady_type)])
+    if fixed_wake is not None:
+        vsp.SetIntAnalysisInput(aero, "FixedWakeFlag", [int(fixed_wake)])
     if ncpu is not None:
         vsp.SetIntAnalysisInput(aero, "NCPU", [int(ncpu)])
 
@@ -688,7 +691,7 @@ def run_single_design(
                 res = run_vspaero(
                     vsp3_path, s_ref, b_ref, c_ref, x_cg, v,
                     alphas[0], alphas[-1], len(alphas),
-                    ncpu=8, thin_set=vsp.SET_SHOWN, set_re=True,
+                    ncpu=8, thin_set=vsp.SET_SHOWN, set_re=True, set_rho=True,
                 )
                 e_fit = oswald_from_polar(res["CL"], res["CDi"], s_ref, b_ref)
                 q = 0.5 * RHO * (v ** 2) * s_ref
@@ -705,7 +708,8 @@ def run_single_design(
         vsp3_path = shutil.copy(plane_vsp3, f"{case}.vsp3")
         run_vspaero(
             vsp3_path, s_ref, b_ref, c_ref, x_cg, v,
-            0.0, 0.0, 1, ncpu=8, thin_set=vsp.SET_SHOWN, set_re=True, unsteady_type=1,
+            0.0, 0.0, 1, ncpu=8, thin_set=vsp.SET_SHOWN, set_re=True, set_rho=True,
+            unsteady_type=1, fixed_wake=1,
         )
         stab_dict = read_stability(f"{case}.stab")
         with open("stability.csv", "w", newline="") as f:
