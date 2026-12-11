@@ -1,16 +1,16 @@
-import os
 import csv
-import glob
-import math
+import os
 import uuid
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 from scipy.stats import qmc
+from utils import vsp_utils as vu
+from utils.vsp_utils import planform  # re-exported for vsp_optimization.py
 
-# INPUTS ----------------------------------------------------------------------------
+# INPUTS
 
-N_SAMPLES = 256
+N_SAMPLES = 64
 KEEP_PCTL = (2.0, 98.0)  # percentiles of feasible samples
 VELOCITY = 20.0          # [m/s] cruise airspeed
 
@@ -41,19 +41,17 @@ AR_MIN = 5.0
 AR_MAX = 15.0
 TIP_CHORD_MIN = 0.05
 
-# OTHER INPUTS (NO CHANGES REQUIRED) ------------------------------------------------
+# OTHER INPUTS (NO CHANGES REQUIRED)
 
-RHO = 1.225
+RHO = vu.RHO
 Q_INF = 0.5 * RHO * VELOCITY ** 2
-
 ALPHA_STEP_DEG = 1.0
 
 ALL_NAMES = list(PARAMS)
-VAR_NAMES = [n for n, v in PARAMS.items() if isinstance(v, (tuple, list))]
-FIXED = {n: float(v) for n, v in PARAMS.items() if n not in VAR_NAMES}
-for n in VAR_NAMES:
-    if not PARAMS[n][0] < PARAMS[n][1]:
-        raise ValueError(f"bad bounds for {n}: {PARAMS[n]}")
+VAR_NAMES, FIXED, _ = vu.parse_params(PARAMS)
+LO = np.array([PARAMS[n][0] for n in VAR_NAMES])
+HI = np.array([PARAMS[n][1] for n in VAR_NAMES])
+ND = len(VAR_NAMES)
 
 SAMPLE_CSV = "dse_samples.csv"
 CONSTRAINTS = ["lift", "trim", "ar_min", "ar_max", "tip_chord"]
@@ -61,88 +59,34 @@ DERIVED = ["AR", "S_ref", "MAC", "tip_chord", "CL", "CD", "LD", "drag", "lift",
            "weight", "CM_cg", "CM_alpha_cg", "x_np", "x_cg", "feasible"]
 FIELDS = ALL_NAMES + DERIVED + [f"v_{c}" for c in CONSTRAINTS]
 
-LO = np.array([PARAMS[n][0] for n in VAR_NAMES])
-HI = np.array([PARAMS[n][1] for n in VAR_NAMES])
-ND = len(VAR_NAMES)
-
 def total_weight(span, s_ref):
     return 9.81 * (M_FIXED + M_SPAR_PER_M * span + M_SKIN_PER_M2 * s_ref)
 
-def planform(root_chord, taper, span):
-    tip_chord = root_chord * taper
-    s_ref = 0.5 * (root_chord + tip_chord) * span
-    ar = span ** 2 / max(s_ref, 1e-12)
-    mac = (2.0 / 3.0) * root_chord * (1.0 + taper + taper ** 2) / (1.0 + taper)
-    y_mac = (span / 2.0) * (1.0 + 2.0 * taper) / (3.0 * (1.0 + taper))
-    return dict(tip_chord=tip_chord, s_ref=s_ref, ar=ar, mac=mac, y_mac=y_mac)
-
-import vsp_optimization as vo  # noqa: E402
-
 def evaluate(x):
-    p = dict(FIXED)
-    p.update(zip(VAR_NAMES, (float(v) for v in x)))
-    root_chord, taper, sweep, washout, span, alpha, dihedral = (
-        p["root_chord"], p["taper"], p["sweep"], p["washout"],
-        p["span"], p["alpha"], p["dihedral"])
+    p = vu.unpack_params(x, VAR_NAMES, FIXED)
     run_id = f"dse_{uuid.uuid4().hex[:8]}"
     try:
-        g = planform(root_chord, taper, span)
-        s_ref, ar, mac = g["s_ref"], g["ar"], g["mac"]
-        weight = total_weight(span, s_ref)
-        cd0 = vo.estimate_cd0(mac, s_ref, sweep)
-
-        vsp3_path, _ = vo.generate_wing(run_id, span, root_chord, taper,
-                                        sweep, dihedral, washout)
-        r = vo._run_vspaero(vsp3_path, s_ref, span, mac, x_cg=0.0, cd0=cd0,
-                            alpha_start=alpha - ALPHA_STEP_DEG,
-                            alpha_end=alpha + ALPHA_STEP_DEG, alpha_npts=3)
-
-        a = np.asarray(r["Alpha"], dtype=float)
-        cl_m, cl_0, cl_p = [vo._pick(r["CL"], a, alpha + d * ALPHA_STEP_DEG) for d in (-1, 0, 1)]
-        cm_m, cm_0, cm_p = [vo._pick(r["CMy"], a, alpha + d * ALPHA_STEP_DEG) for d in (-1, 0, 1)]
-        cd_0 = vo._pick(r["CD"], a, alpha)
-
-        d_alpha = 2.0 * math.radians(ALPHA_STEP_DEG)
-        cl_alpha, cm_alpha = (cl_p - cl_m) / d_alpha, (cm_p - cm_m) / d_alpha
-        if not np.isfinite(cl_alpha) or abs(cl_alpha) < 1e-6:
-            raise RuntimeError("degenerate CL_alpha")
-
-        x_np = -mac * (cm_alpha / cl_alpha)
-        x_cg = x_np - STATIC_MARGIN * mac
-        cm_cg = cm_0 + cl_0 * x_cg / mac
-        cm_alpha_cg = cm_alpha + cl_alpha * x_cg / mac
-
-        lift = Q_INF * s_ref * cl_0
-        drag = Q_INF * s_ref * cd_0
-        ld = cl_0 / cd_0 if cd_0 > 1e-9 else float("nan")
-
+        res = vu.evaluate_wing(
+            p, run_id, VELOCITY, AIRFOIL_FILE, STATIC_MARGIN,
+            alpha_step=ALPHA_STEP_DEG, rho=RHO,
+        )
+        weight = total_weight(p["span"], res["S_ref"])
         v = {
-            "lift": (weight - lift) / weight,
-            "trim": (abs(cm_cg) - CM_TOL) / CM_TOL,
-            "ar_min": (AR_MIN - ar) / AR_MIN,
-            "ar_max": (ar - AR_MAX) / AR_MAX,
-            "tip_chord": (TIP_CHORD_MIN - g["tip_chord"]) / TIP_CHORD_MIN,
+            "lift":      (weight - res["lift"]) / weight,
+            "trim":      (abs(res["CM_cg"]) - CM_TOL) / CM_TOL,
+            "ar_min":    (AR_MIN - res["AR"]) / AR_MIN,
+            "ar_max":    (res["AR"] - AR_MAX) / AR_MAX,
+            "tip_chord": (TIP_CHORD_MIN - res["tip_chord"]) / TIP_CHORD_MIN,
         }
         if not all(np.isfinite(list(v.values()))):
             raise RuntimeError("non-finite constraint margin")
 
-        row = dict(p)
-        row.update(AR=ar, S_ref=s_ref, MAC=mac, tip_chord=g["tip_chord"],
-                   CL=cl_0, CD=cd_0, LD=ld, drag=drag, lift=lift, weight=weight,
-                   CM_cg=cm_cg, CM_alpha_cg=cm_alpha_cg, x_np=x_np, x_cg=x_cg,
-                   feasible=float(all(val <= 0.0 for val in v.values())))
+        row = {**p, **res, "weight": weight, "feasible": float(all(val <= 0.0 for val in v.values()))}
         row.update({f"v_{k}": val for k, val in v.items()})
         return row
-
     except Exception as e:
         print(f"  [{run_id}] FAILED: {e}")
         return None
-    finally:
-        for filename in glob.glob(f"{run_id}*"):
-            try:
-                os.remove(filename)
-            except OSError:
-                pass
 
 def append(path, row):
     new = not os.path.isfile(path)
@@ -159,25 +103,18 @@ def load(path):
         rows = list(csv.DictReader(f))
     if not rows:
         return None
-    out = {}
-    for k in FIELDS:
-        out[k] = np.array([float(r.get(k, "nan") or "nan") for r in rows])
-    return out
-
-def count_rows(path):
-    d = load(path)
-    return 0 if d is None else len(d["drag"])
+    return {k: np.array([float(r.get(k, "nan") or "nan") for r in rows]) for k in FIELDS}
 
 def sample():
-    done = count_rows(SAMPLE_CSV)
+    existing = load(SAMPLE_CSV)
+    done = 0 if existing is None else len(existing["drag"])
     if done >= N_SAMPLES:
         print(f"[sample] {done} samples already on disk; skipping.")
         return
-    pts = qmc.Sobol(d=ND, scramble=True, seed=1).random(N_SAMPLES)
-    pts = LO + pts * (HI - LO)
+    pts = LO + qmc.Sobol(d=ND, scramble=True, seed=1).random(N_SAMPLES) * (HI - LO)
     print(f"[sample] varying {VAR_NAMES}, fixed {FIXED}")
     print(f"[sample] writing to {SAMPLE_CSV}, resuming at {done}/{N_SAMPLES}")
-    with vo.make_pool() as pool:
+    with vu.make_pool() as pool:
         for i, row in zip(range(done, N_SAMPLES), pool.imap(evaluate, pts[done:])):
             if row is None:
                 continue
@@ -188,29 +125,23 @@ def sample():
 
 def tighten(d):
     m = d["feasible"] > 0.5
+    if m.sum() < 10:
+        return {name: [float(LO[j]), float(HI[j])] for j, name in enumerate(VAR_NAMES)}
     out = {}
     for j, name in enumerate(VAR_NAMES):
-        if m.sum() < 10:
-            out[name] = [float(LO[j]), float(HI[j])]
-            continue
         lo, hi = np.percentile(d[name][m], KEEP_PCTL)
         out[name] = [float(max(LO[j], lo)), float(min(HI[j], hi))]
     return out
-
-def in_box(d, box):
-    m = np.ones(len(d["drag"]), dtype=bool)
-    for name in VAR_NAMES:
-        m &= (d[name] >= box[name][0]) & (d[name] <= box[name][1])
-    return m
 
 def plot_pairs(d, box):
     if ND < 2:
         print("[plot] need at least 2 varied parameters for pair plots; skipping.")
         return
     m = d["feasible"] > 0.5
-    fig, ax = plt.subplots(ND - 1, ND - 1, figsize=(max(2.2 * (ND - 1), 4), max(2.2 * (ND - 1), 4)),
-                           squeeze=False)
+    size = max(2.2 * (ND - 1), 4)
+    fig, ax = plt.subplots(ND - 1, ND - 1, figsize=(size, size), squeeze=False)
     norm = plt.Normalize(*np.percentile(d["drag"][m], [5, 95])) if m.sum() else None
+    sc = None
     for r in range(1, ND):
         for c in range(ND - 1):
             a = ax[r - 1, c]
@@ -219,8 +150,7 @@ def plot_pairs(d, box):
                 continue
             xn, yn = VAR_NAMES[c], VAR_NAMES[r]
             a.scatter(d[xn][~m], d[yn][~m], s=4, c="0.85", lw=0)
-            sc = a.scatter(d[xn][m], d[yn][m], s=8, c=d["drag"][m],
-                           cmap="viridis", norm=norm, lw=0)
+            sc = a.scatter(d[xn][m], d[yn][m], s=8, c=d["drag"][m], cmap="viridis", norm=norm, lw=0)
             a.add_patch(Rectangle((box[xn][0], box[yn][0]),
                                   box[xn][1] - box[xn][0], box[yn][1] - box[yn][0],
                                   fill=False, ec="crimson", lw=1.2))
@@ -235,18 +165,21 @@ def plot_pairs(d, box):
                 a.set_ylabel(yn, fontsize=8)
             else:
                 a.set_yticklabels([])
-    if m.sum():
+    if m.sum() and sc is not None:
         fig.colorbar(sc, ax=ax, shrink=0.5, label="drag [N]")
     fig.suptitle("Feasible region and tightened bounds (red)", fontsize=11)
 
 def summarize(d, box):
     m = d["feasible"] > 0.5
-    kept = in_box(d, box) & m
+    in_b = np.ones(len(d["drag"]), dtype=bool)
+    for name in VAR_NAMES:
+        in_b &= (d[name] >= box[name][0]) & (d[name] <= box[name][1])
+    kept = in_b & m
 
     print("\n--- FEASIBILITY ---")
     print(f"samples            : {len(d['drag'])}")
     print(f"feasible fraction  : {m.mean() * 100:.1f}%")
-    print(f"after tightening   : {kept.sum() / max(in_box(d, box).sum(), 1) * 100:.1f}% "
+    print(f"after tightening   : {kept.sum() / max(in_b.sum(), 1) * 100:.1f}% "
           f"({kept.sum() / max(m.sum(), 1) * 100:.0f}% of feasible designs retained)")
 
     print("\n--- TIGHTENED BOUNDS ---")
@@ -262,10 +195,8 @@ def main():
     if d is None:
         print("No samples were logged.")
         return
-
     box = tighten(d)
     summarize(d, box)
-
     plot_pairs(d, box)
     plt.show()
 
