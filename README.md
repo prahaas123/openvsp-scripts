@@ -85,25 +85,25 @@ The same full analysis as the conventional script, for a tailless swept/delta fl
 
 ### Stability (no OpenVSP needed)
 
-All three read the `aero_full.csv` and `stability.csv` from a single-design script, in the same folder.
+All three read `aero_full.csv` and `stability.csv` from a single-design script in the same folder, and share mass, inertia, and propulsion parameters in `utils/aircraft_config.py`.
 
 #### `3dof_longitudinal_stability.py`
 
-It then applies a pitch disturbance from the trim conditions and integrates the nonlinear 3-DOF longitudinal equations, using `Cm_q` from `stability.csv`.
+Solves continuous longitudinal trim, applies a pitch disturbance, and integrates the 3-DOF longitudinal equations with body-fixed dynamic thrust, `CL_Q`, and `Cm_q` from `stability.csv`.
 
-- **Edit:** `mass`, inertia properties, and the initial disturbance.
-- **Output:** time history plots.
+- **Edit:** shared mass/inertia/propulsion constants in `utils/aircraft_config.py`, and initial disturbances in the script.
+- **Output:** time history plots with trim, stall/limit, and convergence status shown on the figure.
 
 #### `3dof_lateral_stability.py`
 
-Simulates the lateral-directional response to a at `V_trim`. It interpolates the derivatives by velocity from `stability.csv`.
+Simulates the linearized body-axis lateral-directional response at `V_trim` by interpolating derivatives from `stability.csv`.
 
-- **Edit:** `mass`, `I_x`, `I_z`, `I_xz`, `V_trim`, and the initial disturbance.
-- **Output:** time history plots.
+- **Edit:** shared mass/inertia constants in `utils/aircraft_config.py`, and `V_trim`, trim attitude, and initial disturbance in the script.
+- **Output:** time history plots with linear-regime limit and damping status shown on the figure.
 
 #### `dynamic_modes.py`
 
-Finds the trim condition, then builds the linearized longitudinal and lateral state-space matrices and computes their eigenvalues. It plots them alongside the classic approximations: short period, phugoid, Dutch roll, roll and spiral.
+Finds the trim condition, builds the linearized longitudinal and lateral state-space matrices, and computes the coupled mode eigenvalues.
 
-- **Edit:** `mass`, `Ix`, `Iy`, `Iz`, `Ixz`, and the assumed `CLq`.
-- **Output:** trim state and eigenvalues printed to the terminal and a root-locus style plot. Left half-plane means stable.
+- **Edit:** shared mass/inertia/propulsion constants and `CL_Q` in `utils/aircraft_config.py`.
+- **Output:** interactive root-locus plot (hover over modes to inspect values, with trim speed and alpha shown below the plot). Left half-plane means stable.
