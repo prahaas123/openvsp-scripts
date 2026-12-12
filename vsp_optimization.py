@@ -19,17 +19,17 @@ from utils import vsp_utils as vu
 # "tailless"    : zeroes tail proxies, enforces |CM_cg| <= CM_TOL
 AIRCRAFT_TYPE = "conventional"
 
-VELOCITY = 20.0                                       # [m/s] cruise airspeed
-V_STALL_MAX = 11.0                                    # [m/s] max allowable stall speed
-AIRFOIL_FILE = os.path.join("Airfoils", "naca2412.dat")
+VELOCITY = 17.5                                       # [m/s] cruise airspeed (15-20 m/s)
+V_STALL_MAX = 5.0                                     # [m/s] max allowable stall speed
+AIRFOIL_FILE = os.path.join("Airfoils", "goe322.dat")
 STATIC_MARGIN = 0.15                                  # target static margin (fraction of MAC)
 CM_TOL = 0.005                                        # |CM_cg| tolerance (tailless mode only)
 STRIP_CL_FRAC_MAX = 0.85                              # max cruise strip Cl / cl_max
 
 # (lo, hi) -> optimized, single number -> fixed
 PARAMS = {
-    "S_ref":    (0.05, 0.25),   # [m^2] wing planform area
-    "AR":       (5.0, 15.0),    # [-]   aspect ratio
+    "S_ref":    (0.40, 1.00),   # [m^2] wing planform area
+    "AR":       (4.0, 12.0),    # [-]   aspect ratio
     "taper":    (0.25, 1.00),   # [-]   taper ratio (c_tip / c_root)
     "sweep":    0.0,            # [deg] LE sweep (tuple for tailless)
     "washout":  0.0,            # [deg] tip washout (tuple for tailless)
@@ -37,7 +37,7 @@ PARAMS = {
 }
 
 # Weight & Fixed Carbon-Tube Spar
-M_FIXED = 0.265             # [kg]     avionics, battery, propulsion, fuselage, payload
+M_FIXED = 0.55              # [kg]     non-wing mass (~1.3 kg AUW at S_ref ~ 0.7 m^2)
 M_SPAR_PER_M = 0.044        # [kg/m]   fixed spar tube mass per unit span
 M_SKIN_PER_M2 = 0.950       # [kg/m^2] 3D-printed skin + ribs per unit planform area
 SPAR_OD = 0.010             # [m]      carbon tube outer diameter
@@ -49,10 +49,10 @@ SPAR_THICK_FRAC = 0.75      # [-]      usable fraction of airfoil t/c for spar O
 SPAR_FIT_SPAN_FRAC = 0.0    # [-]      span fraction where OD must fit (0.0 = root)
 
 # Geometry Limits & Tail Volume Proxy Penalties (conventional mode only)
-SPAN_MAX = 1.50             # [m]      max full wingspan
+SPAN_MAX = 2.50             # [m]      max full wingspan
 TIP_CHORD_MIN = 0.05        # [m]      min manufacturable tip chord
-TAIL_H_WEIGHT = 4.0         # [N/m^3]  penalizes S_ref * MAC
-TAIL_V_WEIGHT = 0.4         # [N/m^3]  penalizes S_ref * span
+TAIL_H_WEIGHT = 1.0         # [N/m^3]  penalizes S_ref * MAC
+TAIL_V_WEIGHT = 0.1         # [N/m^3]  penalizes S_ref * span
 
 # Optimizer Controls
 N_SOBOL_AERO = 128                      # buildable Sobol samples sent to VSPAERO

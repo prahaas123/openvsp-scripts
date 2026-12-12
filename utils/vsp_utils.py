@@ -246,31 +246,42 @@ def run_vspaero(
 
 
 @functools.lru_cache(maxsize=None)
-def airfoil_thickness(path, tc_default=0.10, xtc_default=0.30):
-    try:
-        pts = []
-        with open(path, "r") as f:
-            for line in f:
-                parts = line.replace(",", " ").split()
-                if len(parts) < 2:
-                    continue
-                try:
-                    x, y = float(parts[0]), float(parts[1])
-                except ValueError:
-                    continue
-                if -0.05 <= x <= 1.05 and abs(y) <= 0.6:
-                    pts.append((x, y))
-        if len(pts) < 20:
-            raise ValueError("too few coordinate pairs")
+def _load_airfoil_surfaces(path):
+    pts = []
+    with open(path, "r") as f:
+        for line in f:
+            parts = line.replace(",", " ").split()
+            if len(parts) < 2:
+                continue
+            try:
+                x, y = float(parts[0]), float(parts[1])
+            except ValueError:
+                continue
+            if -0.05 <= x <= 1.05 and abs(y) <= 0.6:
+                pts.append((x, y))
+    if len(pts) < 20:
+        raise ValueError("too few coordinate pairs")
 
-        pts = np.array(pts)
+    pts = np.array(pts, dtype=float)
+    dx = np.diff(pts[:, 0])
+    if pts[0, 0] < 0.2 and float(np.min(dx)) < -0.5:
+        split = int(np.argmin(dx)) + 1
+        upper, lower = pts[:split], pts[split:]
+    else:
         i_le = int(np.argmin(pts[:, 0]))
         upper, lower = pts[: i_le + 1][::-1], pts[i_le:]
-        if len(upper) < 5 or len(lower) < 5:
-            raise ValueError("could not split surfaces")
-        if np.mean(upper[:, 1]) < np.mean(lower[:, 1]):
-            upper, lower = lower, upper
 
+    if len(upper) < 5 or len(lower) < 5:
+        raise ValueError("could not split surfaces")
+    if np.mean(upper[:, 1]) < np.mean(lower[:, 1]):
+        upper, lower = lower, upper
+    return upper, lower
+
+
+@functools.lru_cache(maxsize=None)
+def airfoil_thickness(path, tc_default=0.10, xtc_default=0.30):
+    try:
+        upper, lower = _load_airfoil_surfaces(path)
         xq = np.linspace(0.0, 1.0, 200)
         iu, il = np.argsort(upper[:, 0]), np.argsort(lower[:, 0])
         thick = np.interp(xq, upper[iu, 0], upper[iu, 1]) - np.interp(xq, lower[il, 0], lower[il, 1])
@@ -323,7 +334,10 @@ def _read_lod(lod_path):
 @functools.lru_cache(maxsize=None)
 def _kulfan_params(airfoil_file):
     import aerosandbox as asb
-    return asb.Airfoil(name="wing", coordinates=airfoil_file).to_kulfan_airfoil().kulfan_parameters
+    upper, lower = _load_airfoil_surfaces(airfoil_file)
+    lower_tail = lower[1:] if np.allclose(upper[0], lower[0], atol=1e-6) else lower
+    coords = np.vstack([upper[::-1], lower_tail])
+    return asb.Airfoil(name="wing", coordinates=coords).to_kulfan_airfoil().kulfan_parameters
 
 
 def _pick_lod_block(blocks, alpha_target):
