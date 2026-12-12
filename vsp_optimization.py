@@ -28,11 +28,11 @@ STRIP_CL_FRAC_MAX = 0.85                              # max cruise strip Cl / cl
 
 # (lo, hi) -> optimized, single number -> fixed
 PARAMS = {
-    "S_ref":    (0.10, 0.40),   # [m^2] wing planform area
-    "AR":       (4.0, 14.0),    # [-]   aspect ratio
+    "S_ref":    (0.01, 1.00),   # [m^2] wing planform area
+    "AR":       (3.5, 16.0),    # [-]   aspect ratio
     "taper":    (0.25, 1.00),   # [-]   taper ratio (c_tip / c_root)
-    "sweep":    0.0,            # [deg] LE sweep (tuple for tailless)
-    "washout":  0.0,            # [deg] tip washout (tuple for tailless)
+    "sweep":    (10.0, 35.0),   # [deg] LE sweep (tuple for tailless)
+    "washout":  (-8.0, 0.0),    # [deg] tip washout (tuple for tailless)
     "dihedral": 2.5,            # [deg] dihedral
 }
 
