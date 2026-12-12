@@ -19,8 +19,8 @@ from utils import vsp_utils as vu
 # "tailless"    : zeroes tail proxies, enforces |CM_cg| <= CM_TOL
 AIRCRAFT_TYPE = "conventional"
 
-VELOCITY = 17.5                                       # [m/s] cruise airspeed (15-20 m/s)
-V_STALL_MAX = 5.0                                     # [m/s] max allowable stall speed
+VELOCITY = 15                                       # [m/s] cruise airspeed (15-20 m/s)
+V_STALL_MAX = 9.0                                   # [m/s] max allowable stall speed
 AIRFOIL_FILE = os.path.join("Airfoils", "goe322.dat")
 STATIC_MARGIN = 0.15                                  # target static margin (fraction of MAC)
 CM_TOL = 0.005                                        # |CM_cg| tolerance (tailless mode only)
@@ -28,8 +28,8 @@ STRIP_CL_FRAC_MAX = 0.85                              # max cruise strip Cl / cl
 
 # (lo, hi) -> optimized, single number -> fixed
 PARAMS = {
-    "S_ref":    (0.40, 1.00),   # [m^2] wing planform area
-    "AR":       (4.0, 12.0),    # [-]   aspect ratio
+    "S_ref":    (0.10, 0.40),   # [m^2] wing planform area
+    "AR":       (4.0, 14.0),    # [-]   aspect ratio
     "taper":    (0.25, 1.00),   # [-]   taper ratio (c_tip / c_root)
     "sweep":    0.0,            # [deg] LE sweep (tuple for tailless)
     "washout":  0.0,            # [deg] tip washout (tuple for tailless)
@@ -37,7 +37,8 @@ PARAMS = {
 }
 
 # Weight & Fixed Carbon-Tube Spar
-M_FIXED = 0.55              # [kg]     non-wing mass (~1.3 kg AUW at S_ref ~ 0.7 m^2)
+M_FIXED = 1.05              # [kg]     non-wing mass (~1.3 kg AUW at S_ref ~ 0.18-0.22 m^2)
+MASS_MAX = 1.30             # [kg]     strict max total AUW (None to disable)
 M_SPAR_PER_M = 0.044        # [kg/m]   fixed spar tube mass per unit span
 M_SKIN_PER_M2 = 0.950       # [kg/m^2] 3D-printed skin + ribs per unit planform area
 SPAR_OD = 0.010             # [m]      carbon tube outer diameter
@@ -72,6 +73,8 @@ if AIRCRAFT_TYPE not in ("conventional", "tailless"):
     raise ValueError(f"AIRCRAFT_TYPE must be 'conventional' or 'tailless', got {AIRCRAFT_TYPE!r}")
 if not (SPAR_OD > SPAR_ID >= 0.0) or min(SPAN_MAX, TIP_CHORD_MIN, DEFLECTION_MAX_FRAC, V_STALL_MAX, STRIP_CL_FRAC_MAX) <= 0.0:
     raise ValueError("Spar diameters and constraint limits must be positive (with SPAR_OD > SPAR_ID).")
+if MASS_MAX is not None and MASS_MAX <= M_FIXED:
+    raise ValueError(f"MASS_MAX ({MASS_MAX} kg) must exceed M_FIXED ({M_FIXED} kg).")
 
 ALL_NAMES = ["S_ref", "AR", "taper", "sweep", "washout", "dihedral"]
 VAR_NAMES, FIXED, BOUNDS = vu.parse_params(PARAMS, ALL_NAMES)
@@ -89,7 +92,8 @@ ALPHA_SWEEP = (0.0, 5.0)
 WING_SPAN_RES, WING_CHORD_RES, WAKE_NUM_ITER, NCPU = 10, 25, 5, 1
 FEAS_TOL, FAILED_OBJECTIVE = 1e-3, 1.0e6
 
-GEOM_CON_NAMES = ["span_max", "tip_chord_min", "spar_fit", "tip_deflection"]
+STRICT_CONS = ("mass_max",) if MASS_MAX is not None else ()
+GEOM_CON_NAMES = ["span_max", "tip_chord_min", "spar_fit", "tip_deflection"] + list(STRICT_CONS)
 AERO_CON_NAMES = ["v_stall", "strip_margin"] + (["cm_pos", "cm_neg"] if CHECK_CM else [])
 ACTIVE_CON_NAMES = GEOM_CON_NAMES + AERO_CON_NAMES
 
@@ -132,6 +136,8 @@ def evaluate_geometry_and_spar(p, tc_max):
         "spar_fit":       (h_avail - SPAR_OD) / SPAR_OD,
         "tip_deflection": (DEFLECTION_MAX_FRAC - defl_frac) / DEFLECTION_MAX_FRAC,
     }
+    if MASS_MAX is not None:
+        geom_cons["mass_max"] = (MASS_MAX - mass_kg) / MASS_MAX
     tail_penalty = (
         TAIL_H_WEIGHT * (s_ref * mac) + TAIL_V_WEIGHT * (s_ref * span)
         if AIRCRAFT_TYPE == "conventional" else 0.0
@@ -181,7 +187,7 @@ def evaluate_candidate(u, stage, tc_max):
             all_cons["cm_neg"] = (CM_TOL + res["CM_cg"]) / tol
 
         objective = float(res["drag"] + geom["tail_penalty"])
-        feasible, score, max_viol = vu.feasibility_score(objective, all_cons, feas_tol=FEAS_TOL)
+        feasible, score, max_viol = vu.feasibility_score(objective, all_cons, feas_tol=FEAS_TOL, strict=STRICT_CONS)
         append_log(_format_row(run_id, stage, p, geom, res, all_cons, objective, feasible, score, max_viol))
 
         cm_str = f" CMcg={res['CM_cg']:+.4f}" if AIRCRAFT_TYPE == "tailless" else ""
@@ -221,7 +227,10 @@ def _run_cobyla_worker(args):
                 best["data"] = data
         return cache["data"]
 
-    cons = [{"type": "ineq", "fun": (lambda u, k=k: eval_cached(u)["all_cons"][k])} for k in ACTIVE_CON_NAMES]
+    cons = [
+        {"type": "ineq", "fun": (lambda u, k=k: eval_cached(u)["all_cons"][k] - (FEAS_TOL if k in STRICT_CONS else 0.0))}
+        for k in ACTIVE_CON_NAMES
+    ]
     minimize(
         lambda u: eval_cached(u)["objective"], np.asarray(u0, dtype=float),
         method="COBYLA", bounds=[(0.0, 1.0)] * len(VAR_NAMES), constraints=cons,
@@ -242,17 +251,17 @@ def generate_sobol_candidates(tc_max):
         p = vu.unpack_params(LO + u * (HI - LO), VAR_NAMES, FIXED)
         geom = evaluate_geometry_and_spar(p, tc_max)
         gcons = geom["geom_cons"]
-        if min(gcons.values()) >= -FEAS_TOL:
+        if all(v >= (0.0 if k in STRICT_CONS else -FEAS_TOL) for k, v in gcons.items()):
             buildable.append(u)
             if len(buildable) >= N_SOBOL_AERO:
                 break
         else:
             n_pre += 1
             for k, v in gcons.items():
-                if v < -FEAS_TOL:
+                if v < (0.0 if k in STRICT_CONS else -FEAS_TOL):
                     reject_counts[k] += 1
             if n_pre <= max_log_pre:
-                _, score, max_viol = vu.feasibility_score(FAILED_OBJECTIVE, gcons, feas_tol=FEAS_TOL)
+                _, score, max_viol = vu.feasibility_score(FAILED_OBJECTIVE, gcons, feas_tol=FEAS_TOL, strict=STRICT_CONS)
                 append_log(_format_row(
                     f"pre_{uuid.uuid4().hex[:8]}", "sobol_pre", p, geom, None,
                     gcons, float("nan"), False, score, max_viol,
@@ -318,7 +327,8 @@ def print_optimal_report(row):
     print("\n--- CONSTRAINTS (g >= 0 feasible) ---")
     for k in ACTIVE_CON_NAMES:
         gv = f(f"g_{k}")
-        tag = "[VIOLATED]" if gv < -FEAS_TOL else ("[ACTIVE]" if gv <= 0.015 else "")
+        tol = 0.0 if k in STRICT_CONS else FEAS_TOL
+        tag = "[VIOLATED]" if gv < -tol else ("[ACTIVE]" if gv <= 0.015 else "")
         print(f"  {k:16s}: {gv:+.4f}  {tag}")
     print(f"\nAll evaluations logged to: {LOG_CSV}\n")
 
@@ -334,7 +344,8 @@ def main():
 
     tc_max, x_tc_max = vu.airfoil_thickness(AIRFOIL_FILE)
     print(f"[setup] mode={AIRCRAFT_TYPE}, airfoil={AIRFOIL_FILE} (t/c={tc_max:.4f} @ x/c={x_tc_max:.3f})")
-    print(f"[setup] V={VELOCITY:.1f} m/s (q={Q_INF:.1f} Pa), V_stall<={V_STALL_MAX:.1f} m/s, "
+    mass_str = f", mass<={MASS_MAX:.2f} kg (strict)" if MASS_MAX is not None else ""
+    print(f"[setup] V={VELOCITY:.1f} m/s (q={Q_INF:.1f} Pa), V_stall<={V_STALL_MAX:.1f} m/s{mass_str}, "
           f"spar {SPAR_OD*1e3:.1f}/{SPAR_ID*1e3:.1f} mm ({DEFLECTION_MAX_FRAC*100:.1f}% @ {N_DEFLECTION:.1f}g)")
     print(f"[setup] varying {VAR_NAMES}, fixed {FIXED}, {N_WORKERS} workers\n")
 

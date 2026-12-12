@@ -40,7 +40,7 @@ Unified wing design-space exploration and cruise drag optimization using **Inter
   - `AIRCRAFT_TYPE` (`"conventional"` applies tail volume proxies `S_ref * MAC` and `S_ref * span` and relaxes wing-only `CM_cg`; `"tailless"` zeroes tail proxies and enforces `|CM_cg| <= CM_TOL`)
   - `VELOCITY`, `V_STALL_MAX`, `AIRFOIL_FILE`, `STATIC_MARGIN`, `CM_TOL`, `STRIP_CL_FRAC_MAX`
   - `PARAMS`: `S_ref`, `AR`, `taper`, `sweep`, `washout`, `dihedral` — each set to `(lo, hi)` to optimize or a single number to hold fixed
-  - weight & fixed carbon-tube spar constants (`M_FIXED`, `M_SPAR_PER_M`, `M_SKIN_PER_M2`, `SPAR_OD`, `SPAR_ID`, `SPAR_E`, `N_DEFLECTION`, `DEFLECTION_MAX_FRAC`, `SPAR_THICK_FRAC`, `SPAR_FIT_SPAN_FRAC`)
+  - weight & fixed carbon-tube spar constants (`M_FIXED`, `MASS_MAX`, `M_SPAR_PER_M`, `M_SKIN_PER_M2`, `SPAR_OD`, `SPAR_ID`, `SPAR_E`, `N_DEFLECTION`, `DEFLECTION_MAX_FRAC`, `SPAR_THICK_FRAC`, `SPAR_FIT_SPAN_FRAC`)
   - geometry limits (`SPAN_MAX`, `TIP_CHORD_MIN`), tail proxy weights (`TAIL_H_WEIGHT`, `TAIL_V_WEIGHT`), and optimizer controls (`N_SOBOL_AERO`, `N_STARTS`, `COBYLA_MAXITER`, `EXPLORE_ONLY`, `PLOT_DESIGN_SPACE`)
 - **Output:** all evaluations (Sobol + COBYLA) logged to `optimization_results_<date>_<time>.csv`, per-constraint pass-rate and multi-start convergence tables, active-constraint report, `design_space.png` pair plot, and `Optimized_Wing.stl`.
 - **Stop:** `Ctrl+C` stops the run cleanly and still reports the best feasible design logged so far.

@@ -860,12 +860,13 @@ def run_single_design(
         print(f"[dashboard] skipped: {exc}")
 
 
-def feasibility_score(objective, cons, *, feas_tol=1e-3, offset=100.0, l1=50.0, l2=200.0):
-    viols = [max(0.0, -float(v)) for v in cons.values()]
-    max_viol = max(viols, default=0.0)
-    if max_viol <= feas_tol:
+def feasibility_score(objective, cons, *, feas_tol=1e-3, strict=(), offset=100.0, l1=50.0, l2=200.0):
+    viols = {k: max(0.0, -float(v)) for k, v in cons.items()}
+    max_viol = max(viols.values(), default=0.0)
+    if all(viols[k] <= (0.0 if k in strict else feas_tol) for k in viols):
         return True, float(objective), max_viol
-    return False, float(offset + l1 * sum(viols) + l2 * sum(v * v for v in viols)), max_viol
+    v_vals = viols.values()
+    return False, float(offset + l1 * sum(v_vals) + l2 * sum(v * v for v in v_vals)), max_viol
 
 
 def select_diverse_seeds(candidates, n_starts, min_dist):
